@@ -34,6 +34,11 @@ Version 2.2 增加可配置的输出设备 API，并将播放用途和内容类�
 ## 构建说明
 参见 GitHub Actions CI.yml
 
+## 发布说明
+NuGet 发布使用[可信发布](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing)，无需保存长期 API key。发布前，包所有者须在 nuget.org 创建可信发布策略：仓库所有者为 `j4587698`，仓库为 `SimpleAudioPlayer.Native`，工作流文件为 `CI.yml`。环境留空，并将策略范围限制为发布 `SimpleAudioPlayer.Native` 的新版本。
+
+工作流默认使用 nuget.org 用户名 `j4587698`；若包所有者的用户名不同，请设置 GitHub Actions 变量 `NUGET_USER`。仅 `main` 上的构建全部成功后才会发布。
+
 ## 协议说明
 本项目采用LGPL-3.0协议授权，关键要求：
 

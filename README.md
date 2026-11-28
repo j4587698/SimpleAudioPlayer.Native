@@ -36,6 +36,11 @@ Use SimpleAudioPlayer.Native 2.3.1 with SimpleAudioPlayer 2.3.1. Older native pa
 ## Building
 Refer to GitHub Actions CI.yml
 
+## Publishing
+NuGet releases use [trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) instead of a stored API key. Before publishing, the package owner must add a nuget.org trusted publishing policy for repository owner `j4587698`, repository `SimpleAudioPlayer.Native`, and workflow file `CI.yml`. Leave the environment empty and scope the policy to publishing new versions of `SimpleAudioPlayer.Native`.
+
+The workflow uses the nuget.org profile `j4587698` by default; set the GitHub Actions variable `NUGET_USER` if the package owner's profile differs. Only successful builds on `main` can publish.
+
 ## License Information
 This project is licensed under LGPL-3.0. Key requirements:
 
