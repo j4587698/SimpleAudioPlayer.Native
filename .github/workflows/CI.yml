@@ -327,6 +327,7 @@ jobs:
     if: needs.prepare.outputs.should_release == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     permissions:
       contents: write
+      id-token: write
     runs-on: ubuntu-latest
     steps:
     - name: Checkout
@@ -399,12 +400,18 @@ jobs:
           unzip -l "$package" "$file" | grep -q "$file"
         done
 
+    - name: NuGet login
+      id: nuget-login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ vars.NUGET_USER || 'j4587698' }}
+
     - name: Publish NuGet Package
       run: |
         for package in "${{ env.NATIVE_PROJECT_DIR }}"/nupkg/*.nupkg; do
           dotnet nuget push "$package" \
             --source "https://api.nuget.org/v3/index.json" \
-            --api-key "${{ secrets.NUGET_API_KEY }}" \
+            --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
             --skip-duplicate
         done
 
