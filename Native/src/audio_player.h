@@ -41,6 +41,9 @@ typedef enum AudioShareMode {
 } AudioShareMode;
 
 #define AUDIO_DEVICE_CONFIG_VERSION 1
+#define AUDIO_EQUALIZER_BAND_COUNT 10
+#define AUDIO_EQUALIZER_MIN_GAIN_DB (-12.0f)
+#define AUDIO_EQUALIZER_MAX_GAIN_DB (12.0f)
 
 typedef struct AudioDeviceConfig {
     uint32_t struct_size;
@@ -84,6 +87,8 @@ AUDIO_PLAYER_API ma_result get_time(AudioContext* ctx, double* time);
 AUDIO_PLAYER_API ma_result get_duration(AudioContext* ctx, double* duration);
 AUDIO_PLAYER_API float get_volume(AudioContext* ctx);
 AUDIO_PLAYER_API ma_result set_volume(AudioContext* ctx, float volume);
+/* Gains map to [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] Hz; each must be in [-12, 12] dB. */
+AUDIO_PLAYER_API ma_result audio_set_equalizer(AudioContext* ctx, ma_bool32 enabled, const float* gains_db, ma_uint32 band_count);
 AUDIO_PLAYER_API ma_device_state get_play_state(AudioContext* ctx);
 AUDIO_PLAYER_API ma_result get_decode_result(AudioContext* ctx);
 
