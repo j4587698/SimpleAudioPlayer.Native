@@ -6,10 +6,17 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <math.h>
 
 #define AUDIO_DECODE_BUFFER_SECONDS 4
 #define AUDIO_DECODE_CHUNK_FRAMES 4096
 #define AUDIO_DECODE_MIN_BUFFER_FRAMES 8192
+#define AUDIO_EQUALIZER_Q 1.4142135623730951
+#define AUDIO_PI 3.14159265358979323846
+
+static const double g_audio_equalizer_frequencies[AUDIO_EQUALIZER_BAND_COUNT] = {
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+};
 
 typedef struct AudioDecoderBackendConfig {
     AudioLengthCallback onGetLength;
@@ -131,7 +138,133 @@ struct AudioContext{
     ma_uint64 decode_scratch_capacity_frames;
     AudioDecoderBackendConfig decoder_backend_config;
     AudioDecoderCallbackState decoder_callback_state;
+    ma_biquad equalizer_filters[AUDIO_EQUALIZER_BAND_COUNT];
+    ma_atomic_float equalizer_coefficients[AUDIO_EQUALIZER_BAND_COUNT][6];
+    ma_atomic_bool32 equalizer_enabled;
+    ma_atomic_uint32 equalizer_config_version;
+    ma_mutex equalizer_config_mutex;
+    ma_uint32 equalizer_filter_count;
+    ma_uint32 equalizer_applied_version;
+    ma_bool32 equalizer_supported;
+    ma_bool32 equalizer_applied_enabled;
 } ;
+
+static ma_biquad_config audio_equalizer_make_config(ma_format format, ma_uint32 channels, ma_uint32 sample_rate, ma_uint32 band, float gain_db)
+{
+    const double frequency = g_audio_equalizer_frequencies[band];
+    if (gain_db == 0.0f || frequency >= (double)sample_rate / 2.0) {
+        return ma_biquad_config_init(format, channels, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    }
+
+    const double amplitude = pow(10.0, (double)gain_db / 40.0);
+    const double omega = 2.0 * AUDIO_PI * frequency / sample_rate;
+    const double cosine = cos(omega);
+    const double alpha = sin(omega) / (2.0 * AUDIO_EQUALIZER_Q);
+    const double b0 = 1.0 + alpha * amplitude;
+    const double b1 = -2.0 * cosine;
+    const double b2 = 1.0 - alpha * amplitude;
+    const double a0 = 1.0 + alpha / amplitude;
+    const double a1 = -2.0 * cosine;
+    const double a2 = 1.0 - alpha / amplitude;
+
+    return ma_biquad_config_init(format, channels, b0, b1, b2, a0, a1, a2);
+}
+
+static ma_result audio_equalizer_init(AudioContext* ctx, ma_format format, ma_uint32 channels, ma_uint32 sample_rate)
+{
+    if (format != ma_format_f32 && format != ma_format_s16) {
+        return MA_SUCCESS;
+    }
+
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        ma_biquad_config config = audio_equalizer_make_config(format, channels, sample_rate, i, 0.0f);
+        ma_result result = ma_biquad_init(&config, NULL, &ctx->equalizer_filters[i]);
+        if (result != MA_SUCCESS) {
+            for (ma_uint32 j = 0; j < ctx->equalizer_filter_count; j++) {
+                ma_biquad_uninit(&ctx->equalizer_filters[j], NULL);
+            }
+            ctx->equalizer_filter_count = 0;
+            return result;
+        }
+
+        ctx->equalizer_filter_count++;
+    }
+
+    ctx->equalizer_supported = MA_TRUE;
+    return MA_SUCCESS;
+}
+
+static void audio_equalizer_uninit(AudioContext* ctx)
+{
+    for (ma_uint32 i = 0; i < ctx->equalizer_filter_count; i++) {
+        ma_biquad_uninit(&ctx->equalizer_filters[i], NULL);
+    }
+
+    ctx->equalizer_filter_count = 0;
+    ctx->equalizer_supported = MA_FALSE;
+}
+
+static void audio_equalizer_apply_pending_config(AudioContext* ctx)
+{
+    if (!ctx->equalizer_supported) {
+        return;
+    }
+
+    const ma_uint32 version_before = ma_atomic_uint32_get(&ctx->equalizer_config_version);
+    if ((version_before & 1) != 0 || version_before == ctx->equalizer_applied_version) {
+        return;
+    }
+
+    const ma_bool32 enabled = ma_atomic_bool32_get(&ctx->equalizer_enabled);
+    float coefficients[AUDIO_EQUALIZER_BAND_COUNT][6];
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        for (ma_uint32 j = 0; j < 6; j++) {
+            coefficients[i][j] = ma_atomic_float_get(&ctx->equalizer_coefficients[i][j]);
+        }
+    }
+
+    const ma_uint32 version_after = ma_atomic_uint32_get(&ctx->equalizer_config_version);
+    if (version_before != version_after || (version_after & 1) != 0) {
+        return;
+    }
+
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        ma_biquad_config config = ma_biquad_config_init(
+            ctx->device.playback.format,
+            ctx->device.playback.channels,
+            coefficients[i][0],
+            coefficients[i][1],
+            coefficients[i][2],
+            coefficients[i][3],
+            coefficients[i][4],
+            coefficients[i][5]);
+        ma_biquad_reinit(&config, &ctx->equalizer_filters[i]);
+    }
+
+    if (!enabled && ctx->equalizer_applied_enabled) {
+        for (ma_uint32 i = 0; i < ctx->equalizer_filter_count; i++) {
+            ma_biquad* filter = &ctx->equalizer_filters[i];
+            /* The bundled ma_biquad_clear_cache clears only the first channel. */
+            memset(filter->pR1, 0, filter->channels * sizeof(*filter->pR1));
+            memset(filter->pR2, 0, filter->channels * sizeof(*filter->pR2));
+        }
+    }
+
+    ctx->equalizer_applied_enabled = enabled;
+    ctx->equalizer_applied_version = version_after;
+}
+
+static void audio_equalizer_process(AudioContext* ctx, void* frames, ma_uint64 frame_count)
+{
+    audio_equalizer_apply_pending_config(ctx);
+    if (!ctx->equalizer_supported || !ctx->equalizer_applied_enabled || frame_count == 0) {
+        return;
+    }
+
+    for (ma_uint32 i = 0; i < ctx->equalizer_filter_count; i++) {
+        ma_biquad_process_pcm_frames(&ctx->equalizer_filters[i], frames, frames, frame_count);
+    }
+}
 
 static ma_uint64 audio_buffer_space_locked(AudioContext* ctx)
 {
@@ -368,6 +501,10 @@ static void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
         ma_event_signal(&ctx->decode_event);
     }
 
+    if (ctx) {
+        audio_equalizer_process(ctx, pOutput, framesRead);
+    }
+
     if (framesRead < frameCount) {
         void* pSilence = ma_offset_pcm_frames_ptr(pOutput, framesRead, pDevice->playback.format, pDevice->playback.channels);
         ma_silence_pcm_frames(pSilence, frameCount - framesRead, pDevice->playback.format, pDevice->playback.channels);
@@ -409,12 +546,31 @@ AUDIO_PLAYER_API AudioContext* audio_context_create(){
         ma_free(ctx, NULL);
         return NULL;
     }
-    if (ma_event_init(&ctx->decode_event) != MA_SUCCESS) {
+    if (ma_mutex_init(&ctx->equalizer_config_mutex) != MA_SUCCESS) {
         ma_mutex_uninit(&ctx->buffer_mutex);
         ma_mutex_uninit(&ctx->mutex);
         ma_free(ctx, NULL);
         return NULL;
     }
+    if (ma_event_init(&ctx->decode_event) != MA_SUCCESS) {
+        ma_mutex_uninit(&ctx->equalizer_config_mutex);
+        ma_mutex_uninit(&ctx->buffer_mutex);
+        ma_mutex_uninit(&ctx->mutex);
+        ma_free(ctx, NULL);
+        return NULL;
+    }
+
+    ma_atomic_bool32_set(&ctx->equalizer_enabled, MA_FALSE);
+    ma_atomic_uint32_set(&ctx->equalizer_config_version, 0);
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][0], 1.0f);
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][1], 0.0f);
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][2], 0.0f);
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][3], 1.0f);
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][4], 0.0f);
+        ma_atomic_float_set(&ctx->equalizer_coefficients[i][5], 0.0f);
+    }
+
     return ctx;
 }
 
@@ -526,8 +682,16 @@ AUDIO_PLAYER_API ma_result audio_init_device_ex(AudioContext* ctx, AudioStopCall
         return result;
     }
 
+    result = audio_equalizer_init(ctx, ctx->device.playback.format, ctx->device.playback.channels, ctx->device.sampleRate);
+    if (result != MA_SUCCESS) {
+        audio_buffer_uninit(ctx);
+        ma_device_uninit(&ctx->device);
+        return result;
+    }
+
     result = audio_decode_thread_start(ctx);
     if (result != MA_SUCCESS) {
+        audio_equalizer_uninit(ctx);
         audio_buffer_uninit(ctx);
         ma_device_uninit(&ctx->device);
         return result;
@@ -657,6 +821,7 @@ AUDIO_PLAYER_API void audio_cleanup(AudioContext* ctx)
         ctx->device_initialized = false;
     }
 
+    audio_equalizer_uninit(ctx);
 	audio_decode_thread_stop(ctx);
 
 	ma_mutex_lock(&ctx->mutex);
@@ -671,6 +836,7 @@ AUDIO_PLAYER_API void audio_cleanup(AudioContext* ctx)
     ma_mutex_unlock(&ctx->buffer_mutex);
 	audio_buffer_uninit(ctx);
 	ma_event_uninit(&ctx->decode_event);
+	ma_mutex_uninit(&ctx->equalizer_config_mutex);
 	ma_mutex_uninit(&ctx->buffer_mutex);
 	ma_mutex_uninit(&ctx->mutex);
     ma_free(ctx, NULL);
@@ -820,6 +986,59 @@ AUDIO_PLAYER_API ma_result set_volume(AudioContext* ctx, float volume){
     if (result != MA_SUCCESS){
         return result;
     }
+
+    return MA_SUCCESS;
+}
+
+AUDIO_PLAYER_API ma_result audio_set_equalizer(AudioContext* ctx, ma_bool32 enabled, const float* gains_db, ma_uint32 band_count)
+{
+    if (ctx == NULL || gains_db == NULL || band_count != AUDIO_EQUALIZER_BAND_COUNT ||
+        (enabled != MA_FALSE && enabled != MA_TRUE)) {
+        return MA_INVALID_ARGS;
+    }
+    if (!ctx->device_initialized) {
+        return MA_DEVICE_NOT_INITIALIZED;
+    }
+
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        if (!isfinite(gains_db[i]) ||
+            gains_db[i] < AUDIO_EQUALIZER_MIN_GAIN_DB ||
+            gains_db[i] > AUDIO_EQUALIZER_MAX_GAIN_DB) {
+            return MA_INVALID_ARGS;
+        }
+    }
+
+    if (!ctx->equalizer_supported) {
+        return enabled ? MA_NOT_IMPLEMENTED : MA_SUCCESS;
+    }
+
+    float coefficients[AUDIO_EQUALIZER_BAND_COUNT][6];
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        ma_biquad_config config = audio_equalizer_make_config(
+            ctx->device.playback.format,
+            ctx->device.playback.channels,
+            ctx->device.sampleRate,
+            i,
+            gains_db[i]);
+        coefficients[i][0] = (float)config.b0;
+        coefficients[i][1] = (float)config.b1;
+        coefficients[i][2] = (float)config.b2;
+        coefficients[i][3] = (float)config.a0;
+        coefficients[i][4] = (float)config.a1;
+        coefficients[i][5] = (float)config.a2;
+    }
+
+    ma_mutex_lock(&ctx->equalizer_config_mutex);
+    const ma_uint32 version = ma_atomic_uint32_get(&ctx->equalizer_config_version);
+    ma_atomic_uint32_set(&ctx->equalizer_config_version, version + 1);
+    ma_atomic_bool32_set(&ctx->equalizer_enabled, enabled);
+    for (ma_uint32 i = 0; i < AUDIO_EQUALIZER_BAND_COUNT; i++) {
+        for (ma_uint32 j = 0; j < 6; j++) {
+            ma_atomic_float_set(&ctx->equalizer_coefficients[i][j], coefficients[i][j]);
+        }
+    }
+    ma_atomic_uint32_set(&ctx->equalizer_config_version, version + 2);
+    ma_mutex_unlock(&ctx->equalizer_config_mutex);
 
     return MA_SUCCESS;
 }
