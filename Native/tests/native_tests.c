@@ -639,23 +639,26 @@ static void test_repeated_loads_do_not_leak(void)
     if (ctx) {
         int ok = 1;
         long long before = -1;
+        long long middle = -1;
         for (int i = 1; i <= 2100 && ok; i++) {
             ok = load_wav(ctx, 100, 1) == MA_SUCCESS;
             audio_stop(ctx);
-            if (i == 100) {
+            if (i == 100 || i == 1100) {
                 /* Let the decode thread finish the short track so in-flight buffers do not skew the snapshot. */
                 sleep_ms(200);
-                before = heap_in_use();
+                if (i == 100) before = heap_in_use();
+                else middle = heap_in_use();
             }
         }
         sleep_ms(200);
         long long after = heap_in_use();
         expect(ok, "a load failed");
-        if (before < 0 || after < 0) {
+        if (before < 0 || middle < 0 || after < 0) {
             skip_test("heap statistics are not available on this platform");
         } else {
             long long growth = after - before;
-            printf("  heap growth over 2000 loads: %lld bytes\n", growth);
+            printf("  heap growth over 2000 loads: %lld bytes (first 1000: %lld, second 1000: %lld)\n",
+                growth, middle - before, after - middle);
             /* A leaked AVPacket per load grows the heap by roughly 200-350 KB here. */
             expect(growth < 64 * 1024, "the heap grew by %lld bytes", growth);
         }
