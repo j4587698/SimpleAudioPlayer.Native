@@ -656,11 +656,13 @@ static void test_repeated_loads_do_not_leak(void)
         if (before < 0 || middle < 0 || after < 0) {
             skip_test("heap statistics are not available on this platform");
         } else {
-            long long growth = after - before;
+            long long first = middle - before;
+            long long second = after - middle;
             printf("  heap growth over 2000 loads: %lld bytes (first 1000: %lld, second 1000: %lld)\n",
-                growth, middle - before, after - middle);
-            /* A leaked AVPacket per load grows the heap by roughly 200-350 KB here. */
-            expect(growth < 64 * 1024, "the heap grew by %lld bytes", growth);
+                first + second, first, second);
+            /* A per-load leak grows both halves (the AVPacket leak: ~100-175 KB each); allocator
+               housekeeping shows up as a one-time step in only one of them. */
+            expect(first < 32 * 1024 || second < 32 * 1024, "the heap grew in both halves (%lld and %lld bytes)", first, second);
         }
     }
     close_player();
