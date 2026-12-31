@@ -111,10 +111,25 @@ jobs:
         mkdir -p $ARTIFACT_DIR/windows-${{ matrix.arch }}
         cp $BUILD_DIR/windows-${{ matrix.arch }}/bin/*.dll $ARTIFACT_DIR/windows-${{ matrix.arch }}/
 
+    - name: Build native tests
+      if: matrix.arch == 'x86_64'
+      run: |
+        mkdir -p $ARTIFACT_DIR/windows-x86_64-tests
+        cp $BUILD_DIR/windows-x86_64/bin/libaudio_player.dll $ARTIFACT_DIR/windows-x86_64-tests/
+        x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -I Native/src Native/tests/native_tests.c \
+          $ARTIFACT_DIR/windows-x86_64-tests/libaudio_player.dll -static-libgcc \
+          -o $ARTIFACT_DIR/windows-x86_64-tests/native_tests.exe
+
     - uses: actions/upload-artifact@v4
       with:
         name: windows-${{ matrix.arch }}
         path: ${{env.ARTIFACT_DIR}}/windows-${{ matrix.arch }}/libaudio_player.dll
+
+    - uses: actions/upload-artifact@v4
+      if: matrix.arch == 'x86_64'
+      with:
+        name: windows-x86_64-tests
+        path: ${{env.ARTIFACT_DIR}}/windows-x86_64-tests/
 
   linux:
     name: Linux
@@ -321,9 +336,82 @@ jobs:
         name: android-${{ matrix.abi }}
         path: ${{env.ARTIFACT_DIR}}/android-${{ matrix.abi }}/libaudio_player.so
 
+  # 运行时回归测试：runner 没有声卡时 miniaudio 会回退到 null 后端。
+  windows-test:
+    name: Windows tests
+    needs: [prepare, windows]
+    if: github.event_name == 'pull_request' || needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: windows-x86_64-tests
+        path: native-tests
+
+    - name: Run native tests
+      working-directory: native-tests
+      env:
+        SAP_TEST_REQUIRE_FFMPEG: '1'
+        SIMPLE_AUDIO_PLAYER_RECORDING_BACKEND: simulated
+      run: ./native_tests.exe
+
+  linux-test:
+    name: Linux tests
+    needs: [prepare, linux]
+    if: github.event_name == 'pull_request' || needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: linux-x86_64
+        path: native-lib
+
+    - name: Build native tests
+      run: |
+        gcc -O2 -Wall -Wextra -I Native/src Native/tests/native_tests.c \
+          -L native-lib -laudio_player -Wl,-rpath,"$PWD/native-lib" -pthread -o native_tests
+
+    - name: Run native tests
+      env:
+        SAP_TEST_REQUIRE_FFMPEG: '1'
+        SIMPLE_AUDIO_PLAYER_RECORDING_BACKEND: simulated
+      run: ./native_tests
+
+  macos-test:
+    name: macOS tests
+    needs: [prepare, macos]
+    if: github.event_name == 'pull_request' || needs.prepare.outputs.should_release == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: macos-arm64
+        path: native-lib
+
+    - name: Build native tests
+      run: |
+        otool -L native-lib/libaudio_player.dylib
+        clang -O2 -Wall -Wextra -I Native/src Native/tests/native_tests.c \
+          -L native-lib -laudio_player -Wl,-rpath,"$PWD/native-lib" -o native_tests
+
+    - name: Run native tests
+      env:
+        SAP_TEST_REQUIRE_FFMPEG: '1'
+        SIMPLE_AUDIO_PLAYER_RECORDING_BACKEND: simulated
+      run: ./native_tests
+
   package_nuget:
     name: Package NuGet
-    needs: [prepare, windows, linux, macos, ios, android]
+    needs: [prepare, windows, linux, macos, ios, android, windows-test, linux-test, macos-test]
     if: needs.prepare.outputs.should_release == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     permissions:
       contents: write
