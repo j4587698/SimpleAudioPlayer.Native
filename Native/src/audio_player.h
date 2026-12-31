@@ -10,7 +10,9 @@ extern "C" {
 
 // 不透明句柄类型
 typedef struct AudioContext AudioContext;
+/* Called on the audio device thread when playback reaches the end or decoding fails; audio_stop must not be called from it. */
 typedef void (*AudioStopCallback)(void);
+/* userdata is the value passed to audio_init_decoder; when that value is NULL, the ma_decoder* is passed instead. */
 typedef ma_result (*AudioLengthCallback)(void* userdata, int64_t* length);
 
 typedef enum AudioPerformanceProfile {
@@ -75,8 +77,11 @@ typedef struct AudioDeviceConfig {
 AUDIO_PLAYER_API AudioContext* audio_context_create(void);
 AUDIO_PLAYER_API ma_result audio_init_device(AudioContext* ctx, AudioStopCallback managedCallback, ma_device_notification_proc notification, const ma_format format, const ma_uint32 channels, const ma_uint32 sampleRate);
 AUDIO_PLAYER_API ma_result audio_init_device_ex(AudioContext* ctx, AudioStopCallback managedCallback, ma_device_notification_proc notification, const AudioDeviceConfig* config);
+/* Stops output and waits for an in-flight read callback before replacing the decoder; the new track starts only after audio_play. */
 AUDIO_PLAYER_API ma_result audio_init_decoder(AudioContext* ctx, ma_decoder_read_proc onRead, ma_decoder_seek_proc onSeek, ma_decoder_tell_proc onTell, AudioLengthCallback onGetLength, ma_bool32 canSeek, void* userdata);
+/* After playback has finished, restarts from the beginning when the source can seek and returns any seek error; otherwise returns MA_AT_END or the decode error. */
 AUDIO_PLAYER_API ma_result audio_play(AudioContext* ctx);
+/* Pauses output without waiting for an in-flight read callback. */
 AUDIO_PLAYER_API ma_result audio_stop(AudioContext* ctx);
 AUDIO_PLAYER_API void audio_cleanup(AudioContext* ctx);
 AUDIO_PLAYER_API ma_result seek_to_time(AudioContext* ctx, const double timeInSec);

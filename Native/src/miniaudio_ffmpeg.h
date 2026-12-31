@@ -746,7 +746,7 @@ MA_API void ma_ffmpeg_uninit(ma_ffmpeg *pFFmpeg, const ma_allocation_callbacks *
     #if !defined(MA_NO_FFMPEG)
     {
         swr_free(&pFFmpeg->swrCtx);
-        av_packet_unref(pFFmpeg->packet);
+        av_packet_free(&pFFmpeg->packet);
         av_frame_free(&pFFmpeg->frame);
         avcodec_free_context(&pFFmpeg->codecCtx);
         ma_ffmpeg_close_input(pFFmpeg);

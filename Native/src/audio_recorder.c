@@ -62,6 +62,7 @@ struct AudioRecorderContext {
     bool output_callback;
     ma_encoder wav_encoder;
     bool wav_encoder_initialized;
+    ma_result wav_io_result;
 #if !defined(MA_NO_FFMPEG)
     AVFormatContext* format_ctx;
     AVIOContext* avio_ctx;
@@ -251,14 +252,26 @@ static ma_result audio_recorder_seek_output(AudioRecorderContext* ctx, ma_int64 
     return result;
 }
 
+/* miniaudio's WAV writer ignores header backfill failures, so remember the first I/O error. */
+static ma_result audio_recorder_track_wav_io(AudioRecorderContext* ctx, ma_result result)
+{
+    if (result != MA_SUCCESS && ctx->wav_io_result == MA_SUCCESS) {
+        ctx->wav_io_result = result;
+    }
+
+    return result;
+}
+
 static ma_result audio_recorder_wav_write(ma_encoder* encoder, const void* buffer, size_t bytesToWrite, size_t* bytesWritten)
 {
-    return audio_recorder_write_output((AudioRecorderContext*)encoder->pUserData, buffer, bytesToWrite, bytesWritten);
+    AudioRecorderContext* ctx = (AudioRecorderContext*)encoder->pUserData;
+    return audio_recorder_track_wav_io(ctx, audio_recorder_write_output(ctx, buffer, bytesToWrite, bytesWritten));
 }
 
 static ma_result audio_recorder_wav_seek(ma_encoder* encoder, ma_int64 offset, ma_seek_origin origin)
 {
-    return audio_recorder_seek_output((AudioRecorderContext*)encoder->pUserData, offset, (int)origin, NULL);
+    AudioRecorderContext* ctx = (AudioRecorderContext*)encoder->pUserData;
+    return audio_recorder_track_wav_io(ctx, audio_recorder_seek_output(ctx, offset, (int)origin, NULL));
 }
 
 static ma_result audio_recorder_init_wav_encoder(AudioRecorderContext* ctx, const char* outputPath, ma_format format, ma_uint32 channels, ma_uint32 sampleRate, ma_uint32 bitRate)
@@ -269,6 +282,7 @@ static ma_result audio_recorder_init_wav_encoder(AudioRecorderContext* ctx, cons
         return MA_INVALID_ARGS;
     }
 
+    ctx->wav_io_result = MA_SUCCESS;
     ma_encoder_config config = ma_encoder_config_init(ma_encoding_format_wav, format, channels, sampleRate);
     ma_result result = ctx->output_callback
         ? ma_encoder_init(audio_recorder_wav_write, audio_recorder_wav_seek, ctx, &config, &ctx->wav_encoder)
@@ -323,7 +337,7 @@ static ma_result audio_recorder_finalize_wav_encoder(AudioRecorderContext* ctx)
     ma_encoder_uninit(&ctx->wav_encoder);
     ctx->wav_encoder_initialized = false;
     ctx->encoder_finalized = true;
-    return MA_SUCCESS;
+    return ctx->wav_io_result;
 }
 
 static void audio_recorder_uninit_wav_encoder(AudioRecorderContext* ctx)
@@ -1110,6 +1124,10 @@ AUDIO_PLAYER_API ma_result audio_recorder_init_file(AudioRecorderContext* ctx, c
     if (!ctx || !outputPath || container == AUDIO_RECORDER_CONTAINER_PCM) {
         return MA_INVALID_ARGS;
     }
+    /* Reject before replacing the output target used by an existing recording. */
+    if (ctx->device_initialized || ctx->encoder_initialized) {
+        return MA_INVALID_OPERATION;
+    }
 
     ctx->output_write = NULL;
     ctx->output_seek = NULL;
@@ -1125,6 +1143,10 @@ AUDIO_PLAYER_API ma_result audio_recorder_init_stream(AudioRecorderContext* ctx,
     }
     if ((container == AUDIO_RECORDER_CONTAINER_WAV || container == AUDIO_RECORDER_CONTAINER_M4A) && !onSeek) {
         return MA_INVALID_ARGS;
+    }
+    /* Reject before replacing the output target used by an existing recording. */
+    if (ctx->device_initialized || ctx->encoder_initialized) {
+        return MA_INVALID_OPERATION;
     }
 
     ctx->output_write = onWrite;
