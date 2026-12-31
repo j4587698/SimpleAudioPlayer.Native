@@ -14,6 +14,18 @@
 #define AUDIO_EQUALIZER_Q 1.4142135623730951
 #define AUDIO_PI 3.14159265358979323846
 
+#if defined(_WIN32)
+#include <windows.h>
+typedef DWORD AudioThreadId;
+static AudioThreadId audio_current_thread_id(void) { return GetCurrentThreadId(); }
+static ma_bool32 audio_thread_id_equal(AudioThreadId a, AudioThreadId b) { return a == b ? MA_TRUE : MA_FALSE; }
+#else
+#include <pthread.h>
+typedef pthread_t AudioThreadId;
+static AudioThreadId audio_current_thread_id(void) { return pthread_self(); }
+static ma_bool32 audio_thread_id_equal(AudioThreadId a, AudioThreadId b) { return pthread_equal(a, b) ? MA_TRUE : MA_FALSE; }
+#endif
+
 static const double g_audio_equalizer_frequencies[AUDIO_EQUALIZER_BAND_COUNT] = {
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
 };
@@ -27,6 +39,8 @@ typedef struct AudioDecoderCallbackState {
     ma_decoder_read_proc onRead;
     ma_decoder_seek_proc onSeek;
     ma_decoder_tell_proc onTell;
+    AudioLengthCallback onGetLength;
+    void* lengthUserData;
     ma_bool32 canSeek;
 } AudioDecoderCallbackState;
 
@@ -64,6 +78,24 @@ static ma_result audio_decoder_tell_proxy(ma_decoder* pDecoder, ma_int64* pCurso
     return state->onTell(pDecoder, pCursor);
 }
 
+/* The FFmpeg backend passes the ma_decoder* it was initialized with. */
+static ma_result audio_decoder_length_proxy(void* pReadSeekTellUserData, ma_int64* pLength)
+{
+    ma_decoder* pDecoder = (ma_decoder*)pReadSeekTellUserData;
+    AudioDecoderCallbackState* state = pDecoder != NULL ? (AudioDecoderCallbackState*)pDecoder->pUserData : NULL;
+    int64_t length = 0;
+    ma_result result;
+
+    if (state == NULL || state->onGetLength == NULL || pLength == NULL) {
+        return MA_INVALID_ARGS;
+    }
+
+    /* A NULL userdata keeps the historical contract of receiving the decoder pointer. */
+    result = state->onGetLength(state->lengthUserData != NULL ? state->lengthUserData : (void*)pDecoder, &length);
+    *pLength = (ma_int64)length;
+    return result;
+}
+
 
 // 自定义后端实现
 static ma_result ma_decoding_backend_init__ffmpeg(void* pUserData, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell, void* pReadSeekTellUserData, const ma_decoding_backend_config* pConfig, const ma_allocation_callbacks* pAllocationCallbacks, ma_data_source** ppBackend)
@@ -81,7 +113,7 @@ static ma_result ma_decoding_backend_init__ffmpeg(void* pUserData, ma_read_proc 
         onRead,
         onSeek,
         onTell,
-        backendConfig != NULL ? (ma_ffmpeg_length_proc)backendConfig->onGetLength : NULL,
+        backendConfig != NULL && backendConfig->onGetLength != NULL ? audio_decoder_length_proxy : NULL,
         backendConfig != NULL ? backendConfig->canSeek : MA_TRUE,
         pReadSeekTellUserData,
         pConfig,
@@ -126,7 +158,14 @@ struct AudioContext{
     bool decode_eof;
     bool decode_failed;
     bool playback_completed;
+    bool playback_enabled;
+    bool stop_callback_active;
+    AudioThreadId stop_callback_thread;
     ma_result decode_result;
+    ma_uint64 decode_generation;
+    ma_uint32 decoder_sample_rate;
+    ma_uint64 decoder_length_frames;
+    ma_result decoder_length_result;
     ma_uint8* pcm_buffer;
     ma_uint64 pcm_buffer_capacity_frames;
     ma_uint64 pcm_buffer_read_frame;
@@ -407,34 +446,53 @@ static ma_thread_result MA_THREADCALL decode_thread_proc(void* pData)
 
         ma_uint64 framesToRead = spaceFrames < ctx->decode_scratch_capacity_frames ? spaceFrames : ctx->decode_scratch_capacity_frames;
         ma_uint64 framesRead = 0;
+        ma_uint64 generation;
+        ma_uint64 lengthFrames = 0;
+        ma_result lengthResult = MA_INVALID_OPERATION;
         ma_result result = MA_INVALID_OPERATION;
 
+        /* Load and seek change the generation while holding ctx->mutex, so this snapshot matches the decoder being read. */
         ma_mutex_lock(&ctx->mutex);
-        if (ctx->decoder.pBackend != NULL) {
+        ma_mutex_lock(&ctx->buffer_mutex);
+        generation = ctx->decode_generation;
+        canDecode = (ctx->decoder_initialized && ctx->decode_active && !ctx->decode_eof && !ctx->decode_failed) ? MA_TRUE : MA_FALSE;
+        ma_mutex_unlock(&ctx->buffer_mutex);
+        if (canDecode && ctx->decoder.pBackend != NULL) {
             result = ma_data_source_read_pcm_frames(&ctx->decoder, ctx->decode_scratch, framesToRead, &framesRead);
+            lengthResult = ma_decoder_get_length_in_pcm_frames(&ctx->decoder, &lengthFrames);
         }
         ma_mutex_unlock(&ctx->mutex);
 
-        if (framesRead > 0) {
-            ma_mutex_lock(&ctx->buffer_mutex);
-            audio_buffer_write_locked(ctx, ctx->decode_scratch, framesRead);
-            ma_mutex_unlock(&ctx->buffer_mutex);
+        if (!canDecode) {
+            continue;
         }
 
+        ma_mutex_lock(&ctx->buffer_mutex);
+        if (ctx->decode_generation != generation) {
+            /* A load or seek replaced the decoder state while this chunk was being read. */
+            ma_mutex_unlock(&ctx->buffer_mutex);
+            continue;
+        }
+
+        if (framesRead > 0) {
+            audio_buffer_write_locked(ctx, ctx->decode_scratch, framesRead);
+        }
+        ctx->decoder_length_frames = lengthFrames;
+        ctx->decoder_length_result = lengthResult;
+
         if (result == MA_AT_END) {
-            ma_mutex_lock(&ctx->buffer_mutex);
             ctx->decode_eof = true;
             ctx->decode_failed = false;
             ctx->decode_active = false;
             ctx->decode_result = MA_SUCCESS;
-            ma_mutex_unlock(&ctx->buffer_mutex);
         } else if (result != MA_SUCCESS) {
-            ma_mutex_lock(&ctx->buffer_mutex);
             ctx->decode_result = result;
             ctx->decode_failed = true;
             ctx->decode_active = false;
-            ma_mutex_unlock(&ctx->buffer_mutex);
-        } else if (framesRead == 0) {
+        }
+        ma_mutex_unlock(&ctx->buffer_mutex);
+
+        if (result == MA_SUCCESS && framesRead == 0) {
             ma_sleep(1);
         }
     }
@@ -490,12 +548,18 @@ static void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
 
     if (ctx) {
         ma_mutex_lock(&ctx->buffer_mutex);
-        framesRead = audio_buffer_read_locked(ctx, pOutput, frameCount);
-        ctx->playback_cursor_frames += framesRead;
-        if ((ctx->decode_eof || ctx->decode_failed) && ctx->pcm_buffer_available_frames == 0 && !ctx->playback_completed) {
-            ctx->playback_completed = true;
-            callback = ctx->managedCallback;
-            notify_completed = MA_TRUE;
+        if (ctx->playback_enabled) {
+            framesRead = audio_buffer_read_locked(ctx, pOutput, frameCount);
+            ctx->playback_cursor_frames += framesRead;
+            if ((ctx->decode_eof || ctx->decode_failed) && ctx->pcm_buffer_available_frames == 0 && !ctx->playback_completed) {
+                ctx->playback_completed = true;
+                callback = ctx->managedCallback;
+                notify_completed = MA_TRUE;
+                if (callback) {
+                    ctx->stop_callback_active = true;
+                    ctx->stop_callback_thread = audio_current_thread_id();
+                }
+            }
         }
     	ma_mutex_unlock(&ctx->buffer_mutex);
         ma_event_signal(&ctx->decode_event);
@@ -512,6 +576,9 @@ static void data_callback(ma_device* pDevice, void* pOutput, const void* pInput,
 
     if (notify_completed && callback) {
         callback();
+        ma_mutex_lock(&ctx->buffer_mutex);
+        ctx->stop_callback_active = false;
+        ma_mutex_unlock(&ctx->buffer_mutex);
     }
 
     (void)pInput;
@@ -728,9 +795,18 @@ AUDIO_PLAYER_API ma_result audio_init_decoder(AudioContext* ctx, ma_decoder_read
 {
     if (!ctx) return MA_INVALID_ARGS;
     if (!ctx->device_initialized) return MA_DEVICE_NOT_INITIALIZED;
-    (void)userdata;
 
 	audio_set_decode_active(ctx, false);
+
+    ma_bool32 inStopCallback;
+    ma_mutex_lock(&ctx->buffer_mutex);
+    ctx->playback_enabled = false;
+    inStopCallback = (ctx->stop_callback_active && audio_thread_id_equal(ctx->stop_callback_thread, audio_current_thread_id())) ? MA_TRUE : MA_FALSE;
+    ma_mutex_unlock(&ctx->buffer_mutex);
+    /* A new track waits for audio_play. The device thread itself cannot stop the device; the gate above keeps it silent. */
+    if (!inStopCallback) {
+        ma_device_stop(&ctx->device);
+    }
 
 	ma_mutex_lock(&ctx->mutex);
     if (ctx->decoder.pBackend != NULL){
@@ -738,12 +814,16 @@ AUDIO_PLAYER_API ma_result audio_init_decoder(AudioContext* ctx, ma_decoder_read
 	}
 
     ma_mutex_lock(&ctx->buffer_mutex);
+    ctx->decode_generation++;
     ctx->decoder_initialized = false;
     ctx->decode_eof = false;
     ctx->decode_failed = false;
     ctx->decode_result = MA_SUCCESS;
     ctx->playback_completed = false;
     ctx->playback_cursor_frames = 0;
+    ctx->decoder_sample_rate = 0;
+    ctx->decoder_length_frames = 0;
+    ctx->decoder_length_result = MA_INVALID_OPERATION;
     audio_buffer_reset_locked(ctx);
     ma_mutex_unlock(&ctx->buffer_mutex);
 
@@ -758,6 +838,8 @@ AUDIO_PLAYER_API ma_result audio_init_decoder(AudioContext* ctx, ma_decoder_read
     ctx->decoder_callback_state.onRead = onRead;
     ctx->decoder_callback_state.onSeek = onSeek;
     ctx->decoder_callback_state.onTell = onTell;
+    ctx->decoder_callback_state.onGetLength = onGetLength;
+    ctx->decoder_callback_state.lengthUserData = userdata;
     ctx->decoder_callback_state.canSeek = canSeek;
     decoderConfig.pCustomBackendUserData = &ctx->decoder_backend_config;
 
@@ -770,12 +852,18 @@ AUDIO_PLAYER_API ma_result audio_init_decoder(AudioContext* ctx, ma_decoder_read
         &decoderConfig,
         &ctx->decoder);
 	if (result == MA_SUCCESS) {
+        ma_uint64 lengthFrames = 0;
+        ma_result lengthResult = ma_decoder_get_length_in_pcm_frames(&ctx->decoder, &lengthFrames);
+
         ma_mutex_lock(&ctx->buffer_mutex);
         ctx->decoder_initialized = true;
         ctx->decode_active = true;
         ctx->decode_eof = false;
         ctx->decode_failed = false;
         ctx->decode_result = MA_SUCCESS;
+        ctx->decoder_sample_rate = ctx->decoder.outputSampleRate;
+        ctx->decoder_length_frames = lengthFrames;
+        ctx->decoder_length_result = lengthResult;
         ma_mutex_unlock(&ctx->buffer_mutex);
     }
 
@@ -790,11 +878,45 @@ AUDIO_PLAYER_API ma_result audio_play(AudioContext* ctx)
     if (!ctx) return MA_INVALID_ARGS;
 	if (!ctx->device_initialized) return MA_DEVICE_NOT_INITIALIZED;
 
+    ma_bool32 completed;
+    ma_bool32 failed;
+    ma_bool32 canSeek;
+    ma_result decodeResult;
+    ma_mutex_lock(&ctx->buffer_mutex);
+    completed = (ctx->decoder_initialized && ctx->playback_completed) ? MA_TRUE : MA_FALSE;
+    failed = ctx->decode_failed ? MA_TRUE : MA_FALSE;
+    decodeResult = ctx->decode_result;
+    canSeek = ctx->decoder_callback_state.canSeek;
+    ma_mutex_unlock(&ctx->buffer_mutex);
+
+    if (completed) {
+        if (failed) {
+            return decodeResult != MA_SUCCESS ? decodeResult : MA_ERROR;
+        }
+        if (!canSeek) {
+            return MA_AT_END;
+        }
+
+        /* Playing a track that has finished starts it again. */
+        ma_result result = seek_to_time(ctx, 0);
+        if (result != MA_SUCCESS) {
+            return result;
+        }
+    }
+
 	audio_set_decode_active(ctx, true);
+
+    ma_mutex_lock(&ctx->buffer_mutex);
+    ctx->playback_enabled = true;
+    ma_mutex_unlock(&ctx->buffer_mutex);
 
     if (ma_device_start(&ctx->device) == MA_SUCCESS) {
         return MA_SUCCESS;
     }
+
+    ma_mutex_lock(&ctx->buffer_mutex);
+    ctx->playback_enabled = false;
+    ma_mutex_unlock(&ctx->buffer_mutex);
 	return MA_ERROR;
 }
 
@@ -805,9 +927,12 @@ AUDIO_PLAYER_API ma_result audio_stop(AudioContext* ctx)
 
 	audio_set_decode_active(ctx, false);
 
+    ma_mutex_lock(&ctx->buffer_mutex);
+    ctx->playback_enabled = false;
+    ma_mutex_unlock(&ctx->buffer_mutex);
+
+    /* Do not wait for ctx->mutex: an in-flight read callback may be blocked on slow input. */
     ma_device_stop(&ctx->device);
-    ma_mutex_lock(&ctx->mutex);
-    ma_mutex_unlock(&ctx->mutex);
     return MA_SUCCESS;
 }
 
@@ -868,6 +993,7 @@ AUDIO_PLAYER_API ma_result seek_to_time(AudioContext* ctx, const double timeInSe
     ma_mutex_lock(&ctx->buffer_mutex);
 	if (result == MA_SUCCESS) {
         audio_buffer_reset_locked(ctx);
+        ctx->decode_generation++;
 		ctx->playback_completed = false;
         ctx->decode_eof = false;
         ctx->decode_failed = false;
@@ -904,13 +1030,15 @@ AUDIO_PLAYER_API ma_result get_length_in_pcm_frames(AudioContext* ctx, ma_uint64
 		return MA_INVALID_ARGS;
 	}
 
-    ma_mutex_lock(&ctx->mutex);
-    if (ctx->decoder.pBackend == NULL) {
-        ma_mutex_unlock(&ctx->mutex);
+    /* Use the snapshot so a blocked read callback cannot block progress queries. */
+    ma_mutex_lock(&ctx->buffer_mutex);
+    if (!ctx->decoder_initialized) {
+        ma_mutex_unlock(&ctx->buffer_mutex);
         return MA_INVALID_OPERATION;
     }
-    ma_result result = ma_decoder_get_length_in_pcm_frames(&ctx->decoder, frames);
-    ma_mutex_unlock(&ctx->mutex);
+    ma_result result = ctx->decoder_length_result;
+    *frames = result == MA_SUCCESS ? ctx->decoder_length_frames : 0;
+    ma_mutex_unlock(&ctx->buffer_mutex);
     return result;
 }
 
@@ -936,20 +1064,13 @@ AUDIO_PLAYER_API ma_result get_time(AudioContext* ctx, double* time){
     ma_uint64 cursor;
     ma_uint32 sampleRate;
     ma_mutex_lock(&ctx->buffer_mutex);
-    if (!ctx->decoder_initialized) {
+    if (!ctx->decoder_initialized || ctx->decoder_sample_rate == 0) {
         ma_mutex_unlock(&ctx->buffer_mutex);
         return MA_INVALID_OPERATION;
     }
     cursor = ctx->playback_cursor_frames;
+    sampleRate = ctx->decoder_sample_rate;
     ma_mutex_unlock(&ctx->buffer_mutex);
-
-    ma_mutex_lock(&ctx->mutex);
-    if (ctx->decoder.pBackend == NULL || ctx->decoder.outputSampleRate == 0) {
-        ma_mutex_unlock(&ctx->mutex);
-        return MA_INVALID_OPERATION;
-    }
-	sampleRate = ctx->decoder.outputSampleRate;
-	ma_mutex_unlock(&ctx->mutex);
 
     *time = (double)cursor / sampleRate;
     return MA_SUCCESS;
@@ -959,20 +1080,23 @@ AUDIO_PLAYER_API ma_result get_duration(AudioContext* ctx, double* duration){
     if (ctx == NULL || duration == NULL){
 		return MA_INVALID_ARGS;
 	}
-    ma_uint64 cursor;
-    ma_mutex_lock(&ctx->mutex);
-    if (ctx->decoder.pBackend == NULL || ctx->decoder.outputSampleRate == 0) {
-        ma_mutex_unlock(&ctx->mutex);
+    ma_uint64 lengthFrames;
+    ma_uint32 sampleRate;
+    ma_result result;
+    ma_mutex_lock(&ctx->buffer_mutex);
+    if (!ctx->decoder_initialized || ctx->decoder_sample_rate == 0) {
+        ma_mutex_unlock(&ctx->buffer_mutex);
         return MA_INVALID_OPERATION;
     }
-    ma_result result = ma_decoder_get_length_in_pcm_frames(&ctx->decoder, &cursor);
+    result = ctx->decoder_length_result;
+    lengthFrames = ctx->decoder_length_frames;
+    sampleRate = ctx->decoder_sample_rate;
+    ma_mutex_unlock(&ctx->buffer_mutex);
     if (result != MA_SUCCESS) {
-        ma_mutex_unlock(&ctx->mutex);
 		return result;
 	}
 
-    *duration = (double)cursor / ctx->decoder.outputSampleRate;
-    ma_mutex_unlock(&ctx->mutex);
+    *duration = (double)lengthFrames / sampleRate;
     return MA_SUCCESS;
 }
 
